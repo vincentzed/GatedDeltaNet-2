@@ -28,6 +28,7 @@ gate `w` on the value axis. See the kernel modules for the recurrence itself.
 from __future__ import annotations
 
 import math
+import os
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -110,12 +111,17 @@ class GatedDeltaNet2(nn.Module):
         conv_bias: bool = False,
         layer_idx: int = None,
         norm_eps: float = 1e-5,
+        precond_mode: str = "none",
+        rank: int = 1,
         **kwargs,
     ) -> GatedDeltaNet2:
         super().__init__()
 
         self.mode = mode
         self.allow_neg_eigval = allow_neg_eigval
+        self.precond_mode = precond_mode
+        self.rank = rank  # GDN-3 Multi-Rank: R delta edits per token (matched state size)
+        self.collect_stats = False
         self.hidden_size = hidden_size
         self.expand_v = expand_v
 
@@ -151,10 +157,12 @@ class GatedDeltaNet2(nn.Module):
             )
         assert mode in ["chunk", "fused_recurrent"], f"Not supported mode `{mode}`."
 
-        # Query / key / value projections.
+        # Query / key / value projections. For Multi-Rank (rank>1) the key/value
+        # projections are widened by R so each token emits R rank-components
+        # (K_t, V_t in R^{d x R}); the query stays rank-1 (one read per token).
         self.q_proj = nn.Linear(hidden_size, self.key_dim, bias=False)
-        self.k_proj = nn.Linear(hidden_size, self.key_dim, bias=False)
-        self.v_proj = nn.Linear(hidden_size, self.value_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_size, self.key_dim * self.rank, bias=False)
+        self.v_proj = nn.Linear(hidden_size, self.value_dim * self.rank, bias=False)
 
         # Optional depthwise short convolutions on q, k, v. These give the
         # model a small local receptive field before the recurrence and are
@@ -167,13 +175,13 @@ class GatedDeltaNet2(nn.Module):
                 activation="silu",
             )
             self.k_conv1d = ShortConvolution(
-                hidden_size=self.key_dim,
+                hidden_size=self.key_dim * self.rank,
                 kernel_size=conv_size,
                 bias=conv_bias,
                 activation="silu",
             )
             self.v_conv1d = ShortConvolution(
-                hidden_size=self.value_dim,
+                hidden_size=self.value_dim * self.rank,
                 kernel_size=conv_size,
                 bias=conv_bias,
                 activation="silu",
@@ -188,9 +196,10 @@ class GatedDeltaNet2(nn.Module):
 
         # GDN-2 channel-wise gates. b_proj produces the erase gate on the key
         # axis; w_proj produces the write gate on the value axis. Together
-        # they replace the single scalar write-strength gate of KDA.
-        self.b_proj = nn.Linear(hidden_size, self.key_dim, bias=False)
-        self.w_proj = nn.Linear(hidden_size, self.value_dim, bias=False)
+        # they replace the single scalar write-strength gate of KDA. Widened by
+        # R for Multi-Rank (one erase/write gate per rank-component).
+        self.b_proj = nn.Linear(hidden_size, self.key_dim * self.rank, bias=False)
+        self.w_proj = nn.Linear(hidden_size, self.value_dim * self.rank, bias=False)
 
         # Decay-gate parameters. A_log is a per-head log-rate; dt_bias is a
         # per-channel bias initialized so the softplus step-size starts in a
@@ -212,6 +221,30 @@ class GatedDeltaNet2(nn.Module):
         self.o_norm = FusedRMSNormSwishGate(self.head_v_dim, eps=norm_eps)
         self.o_proj = nn.Linear(self.value_dim, hidden_size, bias=False)
         self.apply(self._initialize_weights)
+
+        # GDN-3 Multi-Rank: learned per-(rank, head) scalar rank gate. Initialized
+        # to [1, 0, ..., 0] so at step 0 only rank-0 is active -> exact baseline
+        # containment; extra ranks turn on during training. Scales the (already
+        # L2-normalized) key of each rank-component, so lambda=0 is a true no-op.
+        if self.rank > 1:
+            lam = torch.zeros(self.rank, self.num_heads)
+            lam[0] = 1.0
+            self.rank_lambda = nn.Parameter(lam)
+            self.rank_lambda._no_weight_decay = True
+            # param-count control: freeze lambda at [1,0,...] so the extra ranks
+            # stay inert (widened projections present but unused) -> isolates
+            # whether any gain comes from the active rank mechanism vs param count.
+            if os.environ.get("GDN2_FREEZE_LAMBDA") == "1":
+                self.rank_lambda.requires_grad_(False)
+
+        # GDN-3 preconditioning probe (layer-level transform of kernel inputs).
+        # Mutually exclusive with Multi-Rank.
+        if precond_mode and precond_mode != "none":
+            assert self.rank == 1, "precond_mode and rank>1 are mutually exclusive"
+            from .precond import GDN3Precond
+            self.precond = GDN3Precond(precond_mode, self.num_heads, self.head_k_dim, self.head_v_dim)
+        else:
+            self.precond = None
 
     def _initialize_weights(self, module: nn.Module):
         """Xavier-uniform init for all linear layers, applied via `self.apply`.
@@ -264,6 +297,11 @@ class GatedDeltaNet2(nn.Module):
                 "Arbitrary attention masks of shape [batch_size, seq_len, seq_len] are not allowed."
             )
 
+        # GDN-3 Multi-Rank path (rank>1): handled by a dedicated forward that
+        # expands each token into R sub-tokens through the same kernel.
+        if self.rank > 1:
+            return self._mimo_forward(hidden_states, attention_mask, past_key_values, use_cache, **kwargs)
+
         batch_size, q_len, _ = hidden_states.shape
         # Short non-training sequences use the lower-latency recurrent kernel;
         # training and long sequences use the chunkwise kernel.
@@ -312,6 +350,11 @@ class GatedDeltaNet2(nn.Module):
             -self.A_log.float().exp().repeat_interleave(self.head_k_dim)
             * F.softplus(self.f_proj(hidden_states).float() + self.dt_bias)
         )
+        # Ablation control (sensitivity check): force alpha=1 (no forgetting),
+        # which downgrades Gated DeltaNet -> DeltaNet. Env-gated so it touches
+        # nothing else in the training stack.
+        if os.environ.get("GDN2_NO_DECAY") == "1":
+            g = torch.zeros_like(g)
 
         # GDN-2 gates, both squashed to [0, 1] by a sigmoid. b is the
         # channel-wise erase gate (key axis); w is the channel-wise write
@@ -340,6 +383,23 @@ class GatedDeltaNet2(nn.Module):
         if self.allow_neg_eigval:
             b = b * 2.0
 
+        if self.collect_stats:
+            # channelwise diagnostics: per-channel gate means over (B,T)
+            self._stats = {
+                "b_mean": b.detach().float().mean(dim=(0, 1)),   # [H,Dk] erase gate
+                "w_mean": w.detach().float().mean(dim=(0, 1)),   # [H,Dv] write gate
+                "alpha_mean": g.detach().float().exp().mean(dim=(0, 1)),  # [H,Dk] decay
+            }
+
+        # GDN-3 preconditioning: transform kernel inputs at the layer level.
+        # When active we L2-normalize q/k here so the preconditioner composes on
+        # unit-norm signals, and disable the kernel's internal normalization.
+        l2norm_in_kernel = True
+        if self.precond is not None:
+            self.precond.collect_stats = self.collect_stats
+            q, k, v, b, w = self.precond.transform(q, k, v, b, w)
+            l2norm_in_kernel = False
+
         recurrent_state = last_state["recurrent_state"] if last_state is not None else None
         if mode == "chunk":
             o, recurrent_state = chunk_gdn2(
@@ -353,7 +413,7 @@ class GatedDeltaNet2(nn.Module):
                 dt_bias=self.dt_bias,
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
-                use_qk_l2norm_in_kernel=True,
+                use_qk_l2norm_in_kernel=l2norm_in_kernel,
                 use_gate_in_kernel=False,
                 cu_seqlens=cu_seqlens,
             )
@@ -369,12 +429,27 @@ class GatedDeltaNet2(nn.Module):
                 dt_bias=self.dt_bias,
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
-                use_qk_l2norm_in_kernel=True,
+                use_qk_l2norm_in_kernel=l2norm_in_kernel,
                 use_gate_in_kernel=False,
                 cu_seqlens=cu_seqlens,
             )
         else:
             raise NotImplementedError(f"Not supported mode `{mode}`.")
+
+        if self.collect_stats and mode == "chunk":
+            # Analysis-only: recompute the final recurrent state to measure how
+            # memory energy is distributed across key/value channels.
+            with torch.no_grad():
+                _, S = chunk_gdn2(
+                    q=q, k=k, v=v, g=g, b=b, w=w,
+                    A_log=self.A_log, dt_bias=self.dt_bias,
+                    initial_state=None, output_final_state=True,
+                    use_qk_l2norm_in_kernel=l2norm_in_kernel,
+                    use_gate_in_kernel=False, cu_seqlens=cu_seqlens,
+                )
+                Sf = S.float()  # [B, H, Dk, Dv]
+                self._stats["state_key_energy"] = (Sf ** 2).sum(-1).mean(0)  # [H, Dk]
+                self._stats["state_val_energy"] = (Sf ** 2).sum(-2).mean(0)  # [H, Dv]
 
         # Persist the recurrent state and short-conv state for the next
         # incremental-decoding step.
@@ -394,4 +469,81 @@ class GatedDeltaNet2(nn.Module):
         if attention_mask is not None:
             o = pad_input(o.squeeze(0), indices, batch_size, q_len)
 
+        return o, None, past_key_values
+
+    def _mimo_forward(self, hidden_states, attention_mask, past_key_values, use_cache, **kwargs):
+        """Multi-Rank (rank R>1) forward. Each token performs R sequential rank-one
+        delta edits, realized by expanding the sequence into R sub-tokens through
+        the SAME chunk kernel: decay applied only at sub-token r=0 (alpha=1 within
+        a token group), query placed at every sub-token, output read at r=R-1
+        (state after all R edits). State size is unchanged (d_k x d_v). No varlen /
+        padding / cache support (training + full-sequence eval only)."""
+        from .precond import l2norm
+        R, H = self.rank, self.num_heads
+        Dk, Dv = self.head_k_dim, self.head_v_dim
+        B, T, _ = hidden_states.shape
+        cu_seqlens = kwargs.get("cu_seqlens")
+        assert cu_seqlens is None and attention_mask is None, "MIMO path assumes no varlen/padding"
+        assert self.num_v_heads == self.num_heads, "MIMO path assumes num_v_heads == num_heads"
+        x = hidden_states
+
+        if self.use_short_conv:
+            q = self.q_conv1d(x=self.q_proj(x), cache=None, output_final_state=False, cu_seqlens=None)[0]
+            k = self.k_conv1d(x=self.k_proj(x), cache=None, output_final_state=False, cu_seqlens=None)[0]
+            v = self.v_conv1d(x=self.v_proj(x), cache=None, output_final_state=False, cu_seqlens=None)[0]
+        else:
+            q, k, v = F.silu(self.q_proj(x)), F.silu(self.k_proj(x)), F.silu(self.v_proj(x))
+
+        g = (
+            -self.A_log.float().exp().repeat_interleave(Dk)
+            * F.softplus(self.f_proj(x).float() + self.dt_bias)
+        )  # [B, T, key_dim] (rank-1 decay, shared across the R edits)
+        if os.environ.get("GDN2_NO_DECAY") == "1":
+            g = torch.zeros_like(g)
+        b = self.b_proj(x).sigmoid()  # [B, T, R*key_dim]
+        w = self.w_proj(x).sigmoid()  # [B, T, R*value_dim]
+
+        # split to per-(rank, head) tensors; q/g stay rank-1
+        q = rearrange(q, "b t (h d) -> b t h d", d=Dk)
+        g = rearrange(g, "b t (h d) -> b t h d", d=Dk)
+        k = rearrange(k, "b t (r h d) -> b t r h d", r=R, d=Dk)
+        b = rearrange(b, "b t (r h d) -> b t r h d", r=R, d=Dk)
+        v = rearrange(v, "b t (r h d) -> b t r h d", r=R, d=Dv)
+        w = rearrange(w, "b t (r h d) -> b t r h d", r=R, d=Dv)
+
+        # L2-norm q and each rank's key in-layer (kernel norm disabled), then apply
+        # the rank gate to the NORMALIZED key so lambda=0 is a clean no-op.
+        q = l2norm(q)
+        k = l2norm(k)
+        k = k * self.rank_lambda.view(1, 1, R, H, 1).to(k.dtype)
+        if self.allow_neg_eigval:
+            b = b * 2.0
+
+        if self.collect_stats:
+            self._stats = {
+                "b_mean": b.detach().float().mean(dim=(0, 1, 2)),
+                "w_mean": w.detach().float().mean(dim=(0, 1, 2)),
+                "alpha_mean": g.detach().float().exp().mean(dim=(0, 1)),
+                "rank_lambda": self.rank_lambda.detach().float(),
+            }
+
+        # expand: decay only at r=0; query duplicated to every sub-token
+        gx = torch.zeros(B, T, R, H, Dk, device=g.device, dtype=torch.float32)
+        gx[:, :, 0] = g
+        qx = q.unsqueeze(2).expand(B, T, R, H, Dk).contiguous()
+
+        def seq(z):
+            return rearrange(z, "b t r h d -> b (t r) h d")
+
+        o_exp, _ = chunk_gdn2(
+            q=seq(qx), k=seq(k), v=seq(v), g=seq(gx), b=seq(b), w=seq(w),
+            A_log=self.A_log, dt_bias=self.dt_bias,
+            initial_state=None, output_final_state=False,
+            use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False, cu_seqlens=None,
+        )
+        o = rearrange(o_exp, "b (t r) h d -> b t r h d", r=R)[:, :, -1]  # read state after all R edits
+
+        o = self.o_norm(o, rearrange(self.g_proj(x), "... (h d) -> ... h d", d=Dv))
+        o = rearrange(o, "b t h d -> b t (h d)")
+        o = self.o_proj(o)
         return o, None, past_key_values

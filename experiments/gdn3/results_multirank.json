@@ -1,0 +1,68 @@
+{
+ "200M_1Btok_4seed": {
+  "baseline_rank1": 2.9051,
+  "rank2_frozen_lambda": 2.8967,
+  "rank2_active": 2.8829,
+  "rank4_active": 2.8683,
+  "rank_effect_active_minus_frozen_mean": -0.0139,
+  "rank_effect_std": 0.0006,
+  "params_effect_frozen_minus_baseline": -0.0014,
+  "noise_floor": 0.0035
+ },
+ "1.3B_2Btok_seed3407": {
+  "ppl": {
+   "baseline_rank1": 2.4663,
+   "rank2_frozen": 2.4607,
+   "rank2_active": 2.4555,
+   "params_effect_frozen_minus_base": -0.0056,
+   "mechanism_effect_active_minus_frozen": -0.0052,
+   "total": -0.0108
+  },
+  "mkniah_n200_answerprefix_fixed": {
+   "baseline_rank1": {
+    "L1024": 21.5,
+    "L2048": 15.0,
+    "L4096": 4.5
+   },
+   "rank2_frozen": {
+    "L1024": 20.0,
+    "L2048": 20.0,
+    "L4096": 15.5
+   },
+   "rank2_active": {
+    "L1024": 15.5,
+    "L2048": 17.5,
+    "L4096": 11.0
+   },
+   "note": "Retrieval INIT-VARIANCE-DOMINATED at 2B tok: baseline vs frozen (both effectively rank-1, diff init) swing 4.5->15.5 @4K. Clean rank-mechanism test (active vs frozen) is flat-to-negative. Inconclusive; needs more tokens + seeds. Prior 0/0/0 was an eval bug (missing answer_prefix)."
+  }
+ },
+ "1.3B_15Btok_canonical_seed3407": {
+  "recipe": "canonical tsz512x4k_15B, 15B tokens = ~2.9 epochs over 5.15B-token local pool (epoch-cycling patch)",
+  "heldout_matched_blocks": {
+   "base_2B": 2.4717,
+   "R2_2B": 2.4634,
+   "base_15B_dp8": 3.9562,
+   "R2_15B_dp4": 2.1178
+  },
+  "train_tail30": {
+   "base_15B": 0.5151,
+   "R2_15B": 2.1135,
+   "note": "cross-arm tail30 INVALID in multi-epoch regime (different batches)"
+  },
+  "mkniah_n200_fixed": {
+   "base_15B": [
+    3.0,
+    2.0,
+    1.0
+   ],
+   "R2_15B": [
+    19.5,
+    20.5,
+    19.0
+   ]
+  },
+  "verdict": "baseline catastrophically overfit (train 0.52/heldout 3.96/MK 3%); R2 zero memorization gap, heldout 2.46->2.12, MK ~19-20 flat incl 19.0@4K (best measured). NOT attributable to rank: confounded by DP8-vs-DP4 partitioning + single seed. 2B heldout re-confirms rank ppl win (-0.0083).",
+  "lambda_recruitment": "both rank slots ~0.3-0.65 across all layers (heavily recruited off [1,0])"
+ }
+}

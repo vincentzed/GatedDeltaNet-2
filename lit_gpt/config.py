@@ -60,6 +60,9 @@ class Config:
     _mlp_class: Literal["LLaMAMLP"] = "LLaMAMLP"
     intermediate_size: Optional[int] = None
     condense_ratio: int = 1
+    precond_mode: str = "none"  # GDN-3 preconditioning probe: none|idea1..idea5
+    gdn2_use_short_conv: bool = True  # ablation control: toggle GDN2 short convolution
+    gdn2_rank: int = 1  # GDN-3 Multi-Rank: R delta edits per token (matched state size)
 
     def __post_init__(self):
         # error checking
@@ -148,7 +151,28 @@ configs = [
         intermediate_size=6784,
         local_window=2048,
         mamba_init=True,
-    )
+    ),
+    # ---------------- small all-GDN2 config for short-epoch ablations ----------
+    dict(
+        org="NVIDIA",
+        name="gdn2_small",  # ~190M, all layers GDN2 (recurrent-only)
+        block_size=4096,
+        vocab_size=32000,
+        padding_multiple=64,
+        gdn2_per_layer=1,   # every layer is GDN2 -> pure recurrent, no attention
+        n_layer=6,
+        n_head=8,           # head_size = 1024//8 = 128 (only used for rope sizing)
+        n_embd=1024,
+        rotary_percentage=1.0,
+        parallel_residual=False,
+        bias=False,
+        _norm_class="FusedRMSNorm",
+        norm_eps=1e-5,
+        _mlp_class="LLaMAMLP",
+        intermediate_size=2816,
+        local_window=2048,
+        mamba_init=True,
+    ),
 ]
 
 name_to_config = {config["name"]: config for config in configs}

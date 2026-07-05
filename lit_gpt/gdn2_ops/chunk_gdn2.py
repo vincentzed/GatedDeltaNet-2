@@ -62,7 +62,7 @@ import triton
 import triton.language as tl
 
 from fla.modules.l2norm import l2norm_fwd, l2norm_bwd
-from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
+from ._fla_compat import chunk_gla_fwd_o_gk
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2, gather

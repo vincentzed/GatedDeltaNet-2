@@ -19,7 +19,6 @@ from typing import Any, Dict, List, Mapping, Optional, Type, TypeVar, Union
 import torch
 import torch.nn as nn
 import torch.utils._device
-from lightning.fabric.loggers import CSVLogger
 from torch.serialization import normalize_storage_type
 
 
@@ -413,7 +412,10 @@ class incremental_save:
 T = TypeVar("T")
 
 
-def step_csv_logger(*args: Any, cls: Type[T] = CSVLogger, **kwargs: Any) -> T:
+def step_csv_logger(*args: Any, cls: "Type[T]" = None, **kwargs: Any) -> T:
+    if cls is None:  # lazy: avoids importing the full lightning->pytorch stack at module load
+        from lightning.fabric.loggers import CSVLogger
+        cls = CSVLogger
     logger = cls(*args, **kwargs)
 
     def merge_by(dicts, key):

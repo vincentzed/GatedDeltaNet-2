@@ -12,8 +12,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing_extensions import Self
 
-from flash_attn import flash_attn_func, flash_attn_varlen_func
-from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input
+try:
+    from flash_attn import flash_attn_func, flash_attn_varlen_func
+    from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input
+except Exception:  # flash-attn only needed for attention/SWA layers, not recurrent GDN2
+    flash_attn_func = flash_attn_varlen_func = None
+    index_first_axis = pad_input = unpad_input = None
 
 from lit_gpt.config import Config
 from .fused_rotary_embedding import apply_rotary_emb_func
@@ -209,7 +213,10 @@ class Block(nn.Module):
         self.norm_1 = config.norm_class(config.n_embd, eps=config.norm_eps)
         self.use_gdn2 = layer_idx % config.gdn2_per_layer == 0 if config.gdn2_per_layer > 0 else False
         if self.use_gdn2:
-            self.attn = GatedDeltaNet2(hidden_size=config.n_embd)
+            self.attn = GatedDeltaNet2(hidden_size=config.n_embd,
+                                       precond_mode=getattr(config, "precond_mode", "none"),
+                                       use_short_conv=getattr(config, "gdn2_use_short_conv", True),
+                                       rank=getattr(config, "gdn2_rank", 1))
         else:
             self.attn = CausalSelfAttention(config, n_embd=config.n_embd, layer_idx=layer_idx)
         if not config.shared_attention_norm and config.mlp and not config.parallel_residual:

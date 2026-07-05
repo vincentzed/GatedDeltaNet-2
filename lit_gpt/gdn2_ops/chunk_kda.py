@@ -50,7 +50,7 @@ from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.backends import dispatch
 from fla.ops.cp import FLACPContext
 from fla.ops.cp.comm import all_gather_into_tensor
-from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
+from ._fla_compat import chunk_gla_fwd_o_gk
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp, exp2, gather
@@ -60,13 +60,19 @@ from fla.utils import (
     IS_GATHER_SUPPORTED,
     IS_NVIDIA_HOPPER,
     IS_TF32_SUPPORTED,
-    USE_CUDA_GRAPH,
     autocast_custom_bwd,
     autocast_custom_fwd,
     autotune_cache_kwargs,
     check_shared_mem,
     input_guard,
 )
+
+# `USE_CUDA_GRAPH` was removed from fla.utils in newer fla releases; it is only
+# used as a triton.autotune flag below. Default to disabled (safe everywhere).
+try:
+    from fla.utils import USE_CUDA_GRAPH
+except Exception:
+    USE_CUDA_GRAPH = False
 
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8, 16]
 

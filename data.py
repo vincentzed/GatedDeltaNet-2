@@ -62,31 +62,39 @@ class StatefulStreamingDataset(IterableDataset):
         self.epoch = 0
 
     def __iter__(self):
-        g = torch.Generator()
-        g.manual_seed(self.epoch + self.rank)
-        if self.rng_state is not None:
-            g.set_state(self.rng_state)
-        rand_it = self.randint(0, self.buffer_size, g=g)
-        if self.states is not None:
-            self.data.load_state_dict(self.states)
-        for sample in self.tokenize(self.data):
-            self.tokens += sample
-            if len(self.buffer) < self.buffer_size:
-                # max number of tokens allowed in the chunk buffer
-                n_tokens = self.buffer_size * self.context_length
-                if len(self.tokens) >= n_tokens:
-                    self.buffer = torch.tensor(self.tokens[:n_tokens], dtype=self.dtype).view(self.buffer_size, -1)
-                    self.tokens = self.tokens[n_tokens:]
-            if len(self.buffer) >= self.buffer_size:
-                yield from self.sample(rand_it)
+        # patched: cycle epochs when the stream is exhausted (token budget may exceed
+        # the local pool; max_iters in the training loop bounds total consumption).
+        # A single pass otherwise ends one rank's loop early and hangs the others'
+        # next collective until the NCCL watchdog kills the job.
+        while True:
+            g = torch.Generator()
+            g.manual_seed(self.epoch + self.rank)
+            if self.rng_state is not None:
+                g.set_state(self.rng_state)
+                self.rng_state = None  # one-shot: only valid for the resumed epoch
+            rand_it = self.randint(0, self.buffer_size, g=g)
+            if self.states is not None:
+                self.data.load_state_dict(self.states)
+                self.states = None  # one-shot: re-applying would rewind the stream each epoch
+            for sample in self.tokenize(self.data):
+                self.tokens += sample
+                if len(self.buffer) < self.buffer_size:
+                    # max number of tokens allowed in the chunk buffer
+                    n_tokens = self.buffer_size * self.context_length
+                    if len(self.tokens) >= n_tokens:
+                        self.buffer = torch.tensor(self.tokens[:n_tokens], dtype=self.dtype).view(self.buffer_size, -1)
+                        self.tokens = self.tokens[n_tokens:]
+                if len(self.buffer) >= self.buffer_size:
+                    yield from self.sample(rand_it)
 
-        n_chunks = len(self.tokens) // self.context_length
-        if n_chunks > 0:
-            n_tokens = n_chunks * self.context_length
-            self.buffer = torch.tensor(self.tokens[:n_tokens], dtype=self.dtype).view(n_chunks, -1)
-            self.tokens = self.tokens[n_tokens:]
-        for i in self.buffer[torch.randperm(len(self.buffer), generator=g)].unbind(0):
-            yield {'input_ids': i.to(torch.long)}
+            n_chunks = len(self.tokens) // self.context_length
+            if n_chunks > 0:
+                n_tokens = n_chunks * self.context_length
+                self.buffer = torch.tensor(self.tokens[:n_tokens], dtype=self.dtype).view(n_chunks, -1)
+                self.tokens = self.tokens[n_tokens:]
+            for i in self.buffer[torch.randperm(len(self.buffer), generator=g)].unbind(0):
+                yield {'input_ids': i.to(torch.long)}
+            self.set_epoch(self.epoch + 1)
 
     def tokenize(self, data, batch_size: int = 32):
         buffer = []

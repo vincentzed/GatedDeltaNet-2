@@ -19,7 +19,7 @@ from lit_gpt.packed_dataset import CombinedDataset, PackedDataset
 from lit_gpt.speed_monitor import SpeedMonitorFabric as Monitor
 from lit_gpt.speed_monitor import estimate_flops
 from lit_gpt.utils import chunked_cross_entropy, num_parameters
-from pytorch_lightning.loggers import WandbLogger
+from lightning.pytorch.loggers import WandbLogger  # patched: pytorch_lightning -> lightning.pytorch (same class)
 from transformers import AutoTokenizer
 from lit_gpt import FusedCrossEntropyLoss
 import random
@@ -85,9 +85,11 @@ def main(args):
                 copy_tree(os.path.join(wd, "modern_litgpt/bash_scripts"), target_bash_scripts_save_dir)
                 shutil.copyfile(os.path.join(wd, "modern_litgpt/pretrain.py"), target_pretrain_file)                
     
-    config = Config.from_name(args.model_name)
+    config = Config.from_name(args.model_name, precond_mode=args.precond_mode,
+                              gdn2_use_short_conv=bool(args.gdn2_use_short_conv),
+                              gdn2_rank=int(args.gdn2_rank))  # patched: thread GDN-3 precond + short-conv + multi-rank
     if args.use_stream_tok:
-        tokenizer = AutoTokenizer.from_pretrained('/lustre/fsw/portfolios/nvr/users/ahatamizadeh/models/tokenizers') 
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name)  # patched: their internal tokenizer is not in the repo; use the public 32k stand-in
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         tokenizer.model_max_length = 999999999
@@ -161,7 +163,11 @@ def train(args, _TRAIN_START_TIME, fabric, state, train_dataloader, val_dataload
     max_tokens_per_device = args.max_tokens // fabric.world_size
     tokens_per_iter = args.micro_batch_size * model.config.block_size
     max_iters = max_tokens_per_device // tokens_per_iter
+    if getattr(args, "max_steps", 0):  # patched: short-run cap on micro-iters
+        max_iters = min(max_iters, args.max_steps)
     warmup_iters = args.warmup_tokens // fabric.world_size // tokens_per_iter
+    if getattr(args, "warmup_steps", 0):  # patched: explicit short-run warmup
+        warmup_iters = args.warmup_steps
     initial_iter = state["iter_num"]
     curr_iter = 0
     loss_func = FusedCrossEntropyLoss()    
@@ -491,6 +497,12 @@ if __name__ == "__main__":
     group.add_argument('--val_num_workers', type=int, default=1)
     group.add_argument('--actual_train_time', type=int, default=235, help='actual training time in mins')
     group.add_argument('--micro_batch_size', type=int, default=0, help='micro batch size')
+    group.add_argument('--max_steps', type=int, default=0, help='patched: cap micro-iters for short runs (0=use token budget)')
+    group.add_argument('--precond_mode', type=str, default='none', help='patched: GDN-3 precond none|idea1..idea5')
+    group.add_argument('--gdn2_use_short_conv', type=int, default=1, help='patched: 1=short conv on (default), 0=ablate (positive control)')
+    group.add_argument('--gdn2_rank', type=int, default=1, help='patched: GDN-3 Multi-Rank, R delta edits/token (1=baseline)')
+    group.add_argument('--ga', type=int, default=0, help='patched: override gradient_accumulation_steps (0=auto)')
+    group.add_argument('--warmup_steps', type=int, default=0, help='patched: override warmup iters for short runs (0=token-based)')
 
     args = parser.parse_args()
     name = args.train_config +"_" + args.exp_name
@@ -500,7 +512,7 @@ if __name__ == "__main__":
     train_data_config = [("train_slim", 1.0)]
     val_data_config = [("validation", 1.0)]
 
-    nodes = int(os.getenv("SLURM_NNODES"))
+    nodes = int(os.getenv("SLURM_NNODES", "1"))  # patched: default 1 node off-cluster
     args.nodes = nodes
 
     micro_batch_size = 8  
@@ -553,6 +565,8 @@ if __name__ == "__main__":
     args.batch_size = global_batch_size // devices
 
     gradient_accumulation_steps = args.batch_size // micro_batch_size
+    if args.ga and args.ga > 0:  # patched: override for single-box short runs
+        gradient_accumulation_steps = args.ga
 
     assert gradient_accumulation_steps > 0
     log_iter_interval = args.log_step_interval * gradient_accumulation_steps
